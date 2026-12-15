@@ -12,8 +12,8 @@ from keep_alive import keep_alive
 BOT_TOKEN = os.getenv("BOT_TOKEN") 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=12)
 
-CHANNEL_USERNAME = "@Zenox_ToX"
-ADMIN_ID = 9265728630
+CHANNEL_USERNAME = "@ZenoX_Tools"
+ADMIN_ID = 6043858925
 
 # نفتح بورت الخادم الوهمي فورًا وأول شيء، قبل أي محاولة اتصال بقاعدة البيانات.
 # هذا يضمن أن ريندر يكتشف الخدمة "تعمل" حتى لو تعطل الاتصال بـ Turso أو تأخر،
@@ -50,6 +50,16 @@ db_client = libsql_client.create_client_sync(
 db_lock = threading.Lock()
 
 
+def _reconnect_db():
+    """يعيد إنشاء عميل Turso (يُستدعى داخل db_lock)."""
+    global db_client
+    try:
+        db_client.close()
+    except Exception:
+        pass
+    db_client = libsql_client.create_client_sync(url=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+
+
 def db_execute(sql, params=None):
     """
     تنفيذ استعلام واحد على Turso بأمان من عدة Threads.
@@ -61,7 +71,15 @@ def db_execute(sql, params=None):
     if not acquired:
         raise TimeoutError("تعذر الحصول على قفل قاعدة البيانات خلال 8 ثوانٍ (طلب آخر متعلّق)")
     try:
-        return db_client.execute(sql, params or [])
+        try:
+            return db_client.execute(sql, params or [])
+        except Exception as e:
+            # انقطاع الاتصال بـ Turso (مثل ServerDisconnectedError): نعيد إنشاء العميل ونعيد المحاولة مرة واحدة
+            if any(k in f"{type(e).__name__} {e}" for k in ("Disconnect", "closed", "Closed", "ConnectionReset", "Cannot connect", "ClientOSError")):
+                print(f"[db] انقطع الاتصال ({type(e).__name__}) — إعادة الاتصال...")
+                _reconnect_db()
+                return db_client.execute(sql, params or [])
+            raise
     finally:
         db_lock.release()
 
@@ -223,7 +241,7 @@ class _ExceptionLogger:
         txt = str(exception)
         transient = isinstance(exception, (requests.exceptions.ReadTimeout, requests.exceptions.ConnectTimeout,
                                            requests.exceptions.ConnectionError)) \
-            or any(k in txt for k in ("502", "503", "504", "Bad Gateway", "Read timed out"))
+            or any(k in txt for k in ("502", "503", "504", "Bad Gateway", "Read timed out", "Too Many Requests"))
         if transient:
             print(f"[telebot] عطل شبكة مؤقت (يُعاد تلقائيًا): {type(exception).__name__}")
             return True  # ضجيج عابر من تيليجرام/الشبكة: لا يُسجّل بسجل الأخطاء
@@ -538,53 +556,91 @@ threading.Thread(target=_init_db_safe, daemon=True).start()
 # 1secmail معروفة بعدم الاستقرار (403 / انقطاع متكرر) خصوصًا من IP استضافات مجانية مشتركة.
 # لذلك نعتمد mail.tm كخدمة رئيسية أكثر استقرارًا، ونحتفظ بـ1secmail كخطة بديلة تلقائية.
 
-MAILTM_BASE = "https://api.mail.tm"
+# مزودان بنفس الواجهة (mail.tm و mail.gw). لو حجب أحدهما خادم ريندر ينتقل البوت تلقائيًا للآخر.
+PROVIDERS = {
+    "mailtm": "https://api.mail.tm",
+    "mailgw": "https://api.mail.gw",
+}
+MAILTM_BASE = PROVIDERS["mailtm"]  # للتوافق مع الكود القديم
+# ترويسات تشبه المتصفح: بعض الخدمات تحجب User-Agent الافتراضي لمكتبة requests (سبب شائع لخطأ 403)
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "application/json",
+}
 
 
-def mailtm_list_domains():
-    """يرجع قائمة الدومينات المتاحة حاليًا على mail.tm (تُستخدم لميزة اختيار الدومين)."""
-    resp = requests.get(f"{MAILTM_BASE}/domains", timeout=10)
+def is_pool_provider(provider):
+    return provider in PROVIDERS
+
+
+def _http(method, url, headers=None, **kw):
+    h = dict(HTTP_HEADERS)
+    if headers:
+        h.update(headers)
+    kw.setdefault("timeout", 12)
+    return requests.request(method, url, headers=h, **kw)
+
+
+def mailtm_list_domains(provider="mailtm"):
+    """يرجع الدومينات المتاحة حاليًا عند المزوّد."""
+    resp = _http("GET", f"{PROVIDERS[provider]}/domains")
     resp.raise_for_status()
     domains = resp.json().get("hydra:member", [])
-    return [d["domain"] for d in domains]
+    return [d["domain"] for d in domains if d.get("isActive", True)]
 
 
-def _mailtm_create_account(domain=None):
-    """ينشئ حساب mail.tm جديد ويعيد (email, password, token). يقبل دومين محدد اختياريًا."""
+_domain_cache = {"t": 0.0, "map": {}}  # دومين -> مزود
+
+
+def list_all_domains():
+    """دومينات كل المزودين (مخزّنة 10 دقائق). يرجع قائمة، والخريطة في _domain_cache."""
+    if _domain_cache["map"] and time.time() - _domain_cache["t"] < 600:
+        return list(_domain_cache["map"])
+    found, errs = {}, []
+    for p in PROVIDERS:
+        try:
+            for d in mailtm_list_domains(p):
+                found.setdefault(d, p)
+        except Exception as e:
+            errs.append(f"{p}: {type(e).__name__}: {e}")
+    if errs:
+        log_error("list_domains", Exception(" | ".join(errs)))
+    if found:
+        _domain_cache["map"], _domain_cache["t"] = found, time.time()
+        return list(found)
+    return list(_domain_cache["map"])  # آخر نسخة ناجحة إن وُجدت
+
+
+def _mailtm_create_account(domain=None, provider="mailtm"):
+    """ينشئ حساب جديد عند المزوّد ويعيد بيانات البريد. يقبل دومين محدد اختياريًا."""
+    base = PROVIDERS[provider]
     if not domain:
-        domains = mailtm_list_domains()
+        domains = mailtm_list_domains(provider)
         if not domains:
-            raise RuntimeError("لا توجد دومينات متاحة على mail.tm حاليًا")
+            raise RuntimeError(f"لا توجد دومينات متاحة على {provider}")
         domain = domains[0]
 
     login = generate_random_login()
     password = generate_random_login(14)
     address = f"{login}@{domain}"
 
-    create_resp = requests.post(
-        f"{MAILTM_BASE}/accounts",
-        json={"address": address, "password": password},
-        timeout=10,
-    )
+    create_resp = _http("POST", f"{base}/accounts", json={"address": address, "password": password})
     create_resp.raise_for_status()
 
-    token_resp = requests.post(
-        f"{MAILTM_BASE}/token",
-        json={"address": address, "password": password},
-        timeout=10,
-    )
+    token_resp = _http("POST", f"{base}/token", json={"address": address, "password": password})
     token_resp.raise_for_status()
     token = token_resp.json().get("token")
 
-    return {"provider": "mailtm", "address": address, "password": password, "token": token}
+    return {"provider": provider, "address": address, "password": password, "token": token}
 
 
-def _mailtm_get(path, token, tries=3):
-    """طلب GET لـ mail.tm مع إعادة المحاولة تلقائيًا عند الضغط (429) أو أعطال الخادم/الشبكة."""
+def _mailtm_get(path, token, tries=3, provider="mailtm"):
+    """طلب GET مع إعادة المحاولة تلقائيًا عند الضغط (429) أو أعطال الخادم/الشبكة."""
+    base = PROVIDERS.get(provider, MAILTM_BASE)
     last = None
     for i in range(tries):
         try:
-            r = requests.get(f"{MAILTM_BASE}{path}", headers={"Authorization": f"Bearer {token}"}, timeout=12)
+            r = _http("GET", f"{base}{path}", headers={"Authorization": f"Bearer {token}"})
             if r.status_code == 429 or r.status_code >= 500:
                 last = requests.HTTPError(f"HTTP {r.status_code}", response=r)
                 try:
@@ -605,9 +661,9 @@ def _mailtm_get(path, token, tries=3):
 
 
 def _refresh_mailtm_token(mailbox):
-    """يجدد توكن mail.tm (إذا انتهى) ويحفظه بقاعدة البيانات."""
-    r = requests.post(f"{MAILTM_BASE}/token",
-                      json={"address": mailbox["address"], "password": mailbox["password"]}, timeout=12)
+    """يجدد توكن البريد (إذا انتهى) ويحفظه بقاعدة البيانات."""
+    base = PROVIDERS.get(mailbox.get("provider"), MAILTM_BASE)
+    r = _http("POST", f"{base}/token", json={"address": mailbox["address"], "password": mailbox["password"]})
     r.raise_for_status()
     tok = r.json().get("token")
     mailbox["token"] = tok
@@ -619,22 +675,16 @@ def _refresh_mailtm_token(mailbox):
 
 
 def _mailtm_call(mailbox, path):
+    prov = mailbox.get("provider", "mailtm")
     try:
-        return _mailtm_get(path, mailbox["token"])
+        return _mailtm_get(path, mailbox["token"], provider=prov)
     except requests.HTTPError as e:
         code = getattr(getattr(e, "response", None), "status_code", None)
-        if code == 401 and mailbox.get("password"):
+        # 401 = توكن منتهي. 403 غالبًا توكن مرفوض أيضًا: نجرب التجديد مرة قبل الاستسلام
+        if code in (401, 403) and mailbox.get("password"):
             _refresh_mailtm_token(mailbox)
-            return _mailtm_get(path, mailbox["token"])
+            return _mailtm_get(path, mailbox["token"], provider=prov)
         raise
-
-
-def _mailtm_get_messages(token):
-    return _mailtm_get("/messages", token).get("hydra:member", [])
-
-
-def _mailtm_get_message_detail(token, message_id):
-    return _mailtm_get(f"/messages/{message_id}", token)
 
 
 def _onesecmail_create_account():
@@ -669,22 +719,40 @@ def _onesecmail_get_message_detail(login, domain, message_id):
 
 
 def create_temp_email(domain=None):
-    """يحاول mail.tm أولاً (بالدومين المحدد إن وُجد)، وإن فشل يتحول تلقائيًا إلى 1secmail."""
+    """
+    ينشئ بريدًا: mail.tm ثم mail.gw ثم 1secmail. لو اختار المستخدم دومينًا نبدأ بمزوّده.
+    أي فشل يُسجَّل بتفاصيله بسجل أخطاء البوت (لوحة /settings) بدل ما يختفي.
+    """
+    errors = []
+    order = list(PROVIDERS)
+    chosen_provider = None
+    if domain:
+        list_all_domains()
+        chosen_provider = _domain_cache["map"].get(domain)
+        if chosen_provider:
+            order = [chosen_provider] + [p for p in order if p != chosen_provider]
+    for p in order:
+        try:
+            return _mailtm_create_account(domain if p == chosen_provider else None, p)
+        except Exception as e:
+            errors.append(f"{p}: {type(e).__name__}: {e}")
     try:
-        return _mailtm_create_account(domain)
-    except Exception as e:
-        print(f"[mail.tm] فشل الإنشاء، التحويل إلى 1secmail: {e}")
         return _onesecmail_create_account()
+    except Exception as e:
+        errors.append(f"1secmail: {type(e).__name__}: {e}")
+    msg = " | ".join(errors)
+    log_error("create_email", Exception(msg))
+    raise RuntimeError(msg)
 
 
 def get_inbox(mailbox):
-    if mailbox["provider"] == "mailtm":
+    if is_pool_provider(mailbox["provider"]):
         return _mailtm_call(mailbox, "/messages").get("hydra:member", [])
     return _onesecmail_get_messages(mailbox["login"], mailbox["domain"])
 
 
 def get_message_detail(mailbox, message_id):
-    if mailbox["provider"] == "mailtm":
+    if is_pool_provider(mailbox["provider"]):
         return _mailtm_call(mailbox, f"/messages/{message_id}")
     return _onesecmail_get_message_detail(mailbox["login"], mailbox["domain"], message_id)
 
@@ -976,7 +1044,7 @@ def build_mailbox_text(email, title="✅ **تم إنشاء بريدك بنجاح
 def build_domain_keyboard():
     """لوحة اختيار الدومين + خيار عشوائي + رجوع."""
     try:
-        domains = mailtm_list_domains()[:6]
+        domains = list_all_domains()[:6]
     except Exception as e:
         print(f"[build_domain_keyboard] تعذر جلب الدومينات: {e}")
         domains = []
@@ -1243,12 +1311,9 @@ def callback_query(call):
         if not mailbox:
             bot.answer_callback_query(call.id, "⚠️ هذا البريد غير موجود.", show_alert=True)
             return
-        if mailbox["provider"] == "mailtm" and mailbox.get("password"):
+        if is_pool_provider(mailbox["provider"]) and mailbox.get("password"):
             try:  # تجديد التوكن (قد يكون انتهى)
-                tr = requests.post(f"{MAILTM_BASE}/token",
-                                   json={"address": mailbox["address"], "password": mailbox["password"]}, timeout=10)
-                tr.raise_for_status()
-                mailbox["token"] = tr.json().get("token")
+                _refresh_mailtm_token(mailbox)
             except Exception as e:
                 print(f"[use_mail] تعذر تجديد التوكن: {e}")
         user_emails[user_id] = mailbox
@@ -1896,6 +1961,11 @@ if __name__ == "__main__":
     print("Bot is running...")
     # تشغيل البوت
     bot.infinity_polling(timeout=30, long_polling_timeout=20)
+
+
+
+
+
 
 
 
