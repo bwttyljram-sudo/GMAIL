@@ -13,7 +13,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=12)
 
 CHANNEL_USERNAME = "@ZenoX_Tools"
-ADMIN_ID = 6043858925
+ADMIN_ID = 9265728630
 
 # نفتح بورت الخادم الوهمي فورًا وأول شيء، قبل أي محاولة اتصال بقاعدة البيانات.
 # هذا يضمن أن ريندر يكتشف الخدمة "تعمل" حتى لو تعطل الاتصال بـ Turso أو تأخر،
