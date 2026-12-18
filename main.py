@@ -12,7 +12,7 @@ from keep_alive import keep_alive
 BOT_TOKEN = os.getenv("BOT_TOKEN") 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=12)
 
-CHANNEL_USERNAME = "@ZenoX_Tools"
+CHANNEL_USERNAME = "@ZenoX_ToX"
 ADMIN_ID = 9265728630
 
 # نفتح بورت الخادم الوهمي فورًا وأول شيء، قبل أي محاولة اتصال بقاعدة البيانات.
@@ -593,8 +593,9 @@ _domain_cache = {"t": 0.0, "map": {}}  # دومين -> مزود
 
 
 def list_all_domains():
-    """دومينات كل المزودين (مخزّنة 10 دقائق). يرجع قائمة، والخريطة في _domain_cache."""
-    if _domain_cache["map"] and time.time() - _domain_cache["t"] < 600:
+    """دومينات كل المزودين (مخزّنة). mail.tm/mail.gw أولًا ثم دومينات Guerrilla. الخريطة في _domain_cache."""
+    ttl = 600 if _domain_cache.get("ok") else 60  # لو فشل مزود نعيد المحاولة بسرعة
+    if _domain_cache["map"] and time.time() - _domain_cache["t"] < ttl:
         return list(_domain_cache["map"])
     found, errs = {}, []
     for p in PROVIDERS:
@@ -605,10 +606,10 @@ def list_all_domains():
             errs.append(f"{p}: {type(e).__name__}: {e}")
     if errs:
         log_error("list_domains", Exception(" | ".join(errs)))
-    if found:
-        _domain_cache["map"], _domain_cache["t"] = found, time.time()
-        return list(found)
-    return list(_domain_cache["map"])  # آخر نسخة ناجحة إن وُجدت
+    for d in GUERRILLA_DOMAINS:
+        found.setdefault(d, "guerrilla")
+    _domain_cache["map"], _domain_cache["t"], _domain_cache["ok"] = found, time.time(), not errs
+    return list(found)
 
 
 def _mailtm_create_account(domain=None, provider="mailtm"):
@@ -688,9 +689,11 @@ def _mailtm_call(mailbox, path):
 
 
 GUERRILLA_API = "https://api.guerrillamail.com/ajax.php"
+# كل هذي الدومينات تصل لنفس صندوق Guerrilla (نفس الاسم المستعار)، فنعرضها كخيارات دومين
+GUERRILLA_DOMAINS = ["guerrillamail.com", "sharklasers.com", "grr.la", "guerrillamailblock.com", "pokemail.net", "spam4.me"]
 
 
-def _guerrilla_create_account():
+def _guerrilla_create_account(domain=None):
     """مزود ثالث مستقل (Guerrilla Mail). صلاحية العنوان نحو ساعة، لكنه خطة بديلة موثوقة."""
     r = _http("GET", GUERRILLA_API, params={"f": "get_email_address", "lang": "en", "ip": "127.0.0.1", "agent": "Mozilla"})
     r.raise_for_status()
@@ -698,6 +701,8 @@ def _guerrilla_create_account():
     address, sid = data.get("email_addr"), data.get("sid_token")
     if not address or not sid:
         raise RuntimeError(f"رد غير متوقع من Guerrilla: {str(data)[:120]}")
+    if domain in GUERRILLA_DOMAINS:
+        address = address.split("@")[0] + "@" + domain  # نفس الصندوق بدومين آخر من دومينات الخدمة
     return {"provider": "guerrilla", "address": address, "password": None, "token": sid}
 
 
@@ -762,11 +767,11 @@ def _onesecmail_get_message_detail(login, domain, message_id):
 
 def create_temp_email(domain=None):
     """
-    ينشئ بريدًا: mail.tm ثم mail.gw ثم 1secmail. لو اختار المستخدم دومينًا نبدأ بمزوّده.
+    ينشئ بريدًا: mail.tm ثم mail.gw ثم Guerrilla ثم 1secmail. لو اختار المستخدم دومينًا نبدأ بمزوّده.
     أي فشل يُسجَّل بتفاصيله بسجل أخطاء البوت (لوحة /settings) بدل ما يختفي.
     """
     errors = []
-    order = list(PROVIDERS)
+    order = list(PROVIDERS) + ["guerrilla", "1secmail"]
     chosen_provider = None
     if domain:
         list_all_domains()
@@ -774,15 +779,15 @@ def create_temp_email(domain=None):
         if chosen_provider:
             order = [chosen_provider] + [p for p in order if p != chosen_provider]
     for p in order:
+        d = domain if p == chosen_provider else None  # الدومين المختار يُستخدم فقط عند مزوّده
         try:
-            return _mailtm_create_account(domain if p == chosen_provider else None, p)
+            if p in PROVIDERS:
+                return _mailtm_create_account(d, p)
+            if p == "guerrilla":
+                return _guerrilla_create_account(d)
+            return _onesecmail_create_account()
         except Exception as e:
             errors.append(f"{p}: {type(e).__name__}: {e}")
-    for name, fn in (("guerrilla", _guerrilla_create_account), ("1secmail", _onesecmail_create_account)):
-        try:
-            return fn()
-        except Exception as e:
-            errors.append(f"{name}: {type(e).__name__}: {e}")
     msg = " | ".join(errors)
     log_error("create_email", Exception(msg))
     raise RuntimeError(msg)
@@ -2039,6 +2044,7 @@ if __name__ == "__main__":
     print("Bot is running...")
     # تشغيل البوت
     bot.infinity_polling(timeout=30, long_polling_timeout=20)
+
 
 
 
