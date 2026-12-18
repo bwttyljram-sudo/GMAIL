@@ -687,6 +687,48 @@ def _mailtm_call(mailbox, path):
         raise
 
 
+GUERRILLA_API = "https://api.guerrillamail.com/ajax.php"
+
+
+def _guerrilla_create_account():
+    """مزود ثالث مستقل (Guerrilla Mail). صلاحية العنوان نحو ساعة، لكنه خطة بديلة موثوقة."""
+    r = _http("GET", GUERRILLA_API, params={"f": "get_email_address", "lang": "en", "ip": "127.0.0.1", "agent": "Mozilla"})
+    r.raise_for_status()
+    data = r.json()
+    address, sid = data.get("email_addr"), data.get("sid_token")
+    if not address or not sid:
+        raise RuntimeError(f"رد غير متوقع من Guerrilla: {str(data)[:120]}")
+    return {"provider": "guerrilla", "address": address, "password": None, "token": sid}
+
+
+def _guerrilla_get_messages(mailbox):
+    r = _http("GET", GUERRILLA_API, params={"f": "check_email", "seq": 0, "sid_token": mailbox["token"]})
+    r.raise_for_status()
+    out = []
+    for m in r.json().get("list", []):
+        if "guerrillamail.com" in str(m.get("mail_from", "")):
+            continue  # رسالة الترحيب الجاهزة من الخدمة نفسها
+        out.append({"id": str(m.get("mail_id")), "from": {"address": m.get("mail_from")},
+                    "subject": m.get("mail_subject"), "intro": m.get("mail_excerpt") or ""})
+    return out
+
+
+def _html_to_text(html):
+    import re as _re
+    html = _re.sub(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>', r' \1 ', html or "")
+    html = _re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=_re.S | _re.I)
+    text = _re.sub(r"<[^>]+>", " ", html)
+    return _re.sub(r"[ \t\r\f\v]+", " ", text).strip()
+
+
+def _guerrilla_get_message_detail(mailbox, message_id):
+    r = _http("GET", GUERRILLA_API, params={"f": "fetch_email", "email_id": message_id, "sid_token": mailbox["token"]})
+    r.raise_for_status()
+    d = r.json()
+    return {"from": {"address": d.get("mail_from")}, "subject": d.get("mail_subject"),
+            "textBody": _html_to_text(d.get("mail_body"))}
+
+
 def _onesecmail_create_account():
     resp = requests.get(
         "https://www.1secmail.com/api/v1/?action=genRandomMailbox&count=1",
@@ -736,10 +778,11 @@ def create_temp_email(domain=None):
             return _mailtm_create_account(domain if p == chosen_provider else None, p)
         except Exception as e:
             errors.append(f"{p}: {type(e).__name__}: {e}")
-    try:
-        return _onesecmail_create_account()
-    except Exception as e:
-        errors.append(f"1secmail: {type(e).__name__}: {e}")
+    for name, fn in (("guerrilla", _guerrilla_create_account), ("1secmail", _onesecmail_create_account)):
+        try:
+            return fn()
+        except Exception as e:
+            errors.append(f"{name}: {type(e).__name__}: {e}")
     msg = " | ".join(errors)
     log_error("create_email", Exception(msg))
     raise RuntimeError(msg)
@@ -748,12 +791,16 @@ def create_temp_email(domain=None):
 def get_inbox(mailbox):
     if is_pool_provider(mailbox["provider"]):
         return _mailtm_call(mailbox, "/messages").get("hydra:member", [])
+    if mailbox["provider"] == "guerrilla":
+        return _guerrilla_get_messages(mailbox)
     return _onesecmail_get_messages(mailbox["login"], mailbox["domain"])
 
 
 def get_message_detail(mailbox, message_id):
     if is_pool_provider(mailbox["provider"]):
         return _mailtm_call(mailbox, f"/messages/{message_id}")
+    if mailbox["provider"] == "guerrilla":
+        return _guerrilla_get_message_detail(mailbox, message_id)
     return _onesecmail_get_message_detail(mailbox["login"], mailbox["domain"], message_id)
 
 
@@ -855,6 +902,19 @@ def send_message_safe(chat_id, text):
 
 
 _deliver_locks = {}
+_admin_notified = {}
+
+
+def notify_admin_throttled(key, text, every=600):
+    """يرسل للأدمن تنبيهًا بسبب عطل (مرة كل 10 دقائق كحد أقصى لكل نوع) حتى لا يغرقه."""
+    now = time.time()
+    if now - _admin_notified.get(key, 0) < every:
+        return
+    _admin_notified[key] = now
+    try:
+        bot.send_message(ADMIN_ID, text)
+    except Exception as e:
+        print(f"[notify_admin] {e}")
 
 
 def fetch_message_or_fallback(mailbox, msg):
@@ -1226,6 +1286,7 @@ def callback_query(call):
             mailbox = create_temp_email(domain)
         except Exception as e:
             print(f"[pick_domain] فشل كل مزودي الخدمة: {e}")
+            notify_admin_throttled("create_email", f"⚠️ فشل إنشاء البريد عند مستخدم {user_id}\n\n{str(e)[:3000]}")
             bot.answer_callback_query(
                 call.id,
                 "❌ تعذر إنشاء البريد حاليًا (كل الخدمات معطلة مؤقتًا)، حاول بعد قليل.",
@@ -1440,7 +1501,7 @@ def adm_main_kb():
     return colored([
         [fbtn("📊 الإحصائيات", "primary", "adm:stats"), fbtn("📢 الإذاعة", "primary", "adm:bc")],
         [fbtn("⚙️ إعدادات البوت", "success", "adm:set"), fbtn("🎨 ألوان الأزرار", "success", "adm:colors")],
-        [fbtn("🐞 أخطاء البوت", "danger", "adm:err")],
+        [fbtn("🐞 أخطاء البوت", "danger", "adm:err"), fbtn("🔌 فحص مزودي البريد", "primary", "adm:prov")],
         [fbtn("❌ إغلاق", "danger", "adm:close")],
     ])
 
@@ -1762,6 +1823,23 @@ def admin_callback(call):
             adm_show(call, "🎨 ألوان الأزرار\nاختر زرًا لتغيير لونه (أو لوّن الكل دفعة واحدة):", adm_colors_kb())
             return
 
+        # ---------- فحص مزودي البريد (تشخيص حي) ----------
+        elif sec == "prov":
+            bot.answer_callback_query(call.id, "⏳ جاري فحص المزودين...")
+            lines = ["🔌 حالة مزودي البريد الآن", "━━━━━━━━━━━━━━"]
+            tests = [(p, f"{u}/domains") for p, u in PROVIDERS.items()] + [
+                ("guerrilla", GUERRILLA_API + "?f=get_email_address&lang=en&ip=127.0.0.1&agent=Mozilla")]
+            for name, url in tests:
+                try:
+                    r = _http("GET", url, timeout=10)
+                    ok = "✅" if r.status_code == 200 else "❌"
+                    lines.append(f"{ok} {name}: HTTP {r.status_code}\n   {r.text[:90].strip()!r}")
+                except Exception as e:
+                    lines.append(f"❌ {name}: {type(e).__name__}: {str(e)[:120]}")
+            adm_show(call, "\n".join(lines),
+                     colored([[fbtn("🔄 إعادة الفحص", "success", "adm:prov")], adm_back()]))
+            return
+
         # ---------- الأخطاء ----------
         elif sec == "err":
             changed = adm_show(call, format_errors_text(),
@@ -1961,11 +2039,6 @@ if __name__ == "__main__":
     print("Bot is running...")
     # تشغيل البوت
     bot.infinity_polling(timeout=30, long_polling_timeout=20)
-
-
-
-
-
 
 
 
