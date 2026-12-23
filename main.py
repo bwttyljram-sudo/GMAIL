@@ -577,7 +577,7 @@ def _http(method, url, headers=None, **kw):
     h = dict(HTTP_HEADERS)
     if headers:
         h.update(headers)
-    kw.setdefault("timeout", 12)
+    kw.setdefault("timeout", (5, 12))  # (اتصال، قراءة): المزود المعطل يفشل خلال 5 ثوانٍ لا أكثر
     return requests.request(method, url, headers=h, **kw)
 
 
@@ -734,6 +734,63 @@ def _guerrilla_get_message_detail(mailbox, message_id):
             "textBody": _html_to_text(d.get("mail_body"))}
 
 
+# ---- مزود temp-mail.io (واجهة داخلية غير رسمية) ----
+TMIO_API = "https://api.internal.temp-mail.io/api/v3"
+
+
+def _tmio_create_account():
+    r = _http("POST", f"{TMIO_API}/email/new", json={"min_name_length": 10, "max_name_length": 10})
+    r.raise_for_status()
+    d = r.json()
+    if not d.get("email"):
+        raise RuntimeError(f"رد غير متوقع: {str(d)[:100]}")
+    return {"provider": "tempmail_io", "address": d["email"], "password": None, "token": d.get("token")}
+
+
+def _tmio_messages(mailbox):
+    r = _http("GET", f"{TMIO_API}/email/{mailbox['address']}/messages")
+    r.raise_for_status()
+    out = []
+    for m in r.json():
+        body = m.get("body_text") or _html_to_text(m.get("body_html"))
+        out.append({"id": str(m.get("id")), "from": {"address": m.get("from")}, "subject": m.get("subject"),
+                    "intro": (body or "")[:300], "textBody": body})
+    return out
+
+
+# ---- مزود tempmail.lol ----
+TLOL_API = "https://api.tempmail.lol/v2"
+
+
+def _tlol_create_account():
+    r = _http("POST", f"{TLOL_API}/inbox/create", json={})
+    r.raise_for_status()
+    d = r.json()
+    if not d.get("address") or not d.get("token"):
+        raise RuntimeError(f"رد غير متوقع: {str(d)[:100]}")
+    return {"provider": "tempmail_lol", "address": d["address"], "password": None, "token": d["token"]}
+
+
+def _tlol_messages(mailbox):
+    r = _http("GET", f"{TLOL_API}/inbox", params={"token": mailbox["token"]})
+    r.raise_for_status()
+    out = []
+    for m in r.json().get("emails", []):
+        body = m.get("body") or _html_to_text(m.get("html"))
+        mid = str(m.get("id") or m.get("date") or abs(hash((m.get("from"), m.get("subject"), body[:50]))))
+        out.append({"id": mid, "from": {"address": m.get("from")}, "subject": m.get("subject"),
+                    "intro": (body or "")[:300], "textBody": body})
+    return out
+
+
+def _inline_detail(mailbox, message_id, fetcher):
+    """مزودات بلا نقطة قراءة منفصلة: الرسالة الكاملة موجودة أصلًا ضمن قائمة الوارد."""
+    for m in fetcher(mailbox):
+        if m["id"] == str(message_id):
+            return {"from": m["from"], "subject": m["subject"], "textBody": m.get("textBody") or m.get("intro")}
+    raise RuntimeError("الرسالة غير موجودة بالقائمة")
+
+
 def _onesecmail_create_account():
     resp = requests.get(
         "https://www.1secmail.com/api/v1/?action=genRandomMailbox&count=1",
@@ -765,29 +822,55 @@ def _onesecmail_get_message_detail(login, domain, message_id):
     return resp.json()
 
 
+DEFAULT_PROVIDER_ORDER = ["mailtm", "mailgw", "tempmail_io", "tempmail_lol", "guerrilla", "1secmail"]
+_provider_fail_until = {}  # مزود -> وقت (ثواني) نتخطاه حتى يحين، حتى لا ينتظر المستخدم مزودًا معطلًا كل مرة
+
+
+def provider_order():
+    first = get_setting("provider_first")
+    order = list(DEFAULT_PROVIDER_ORDER)
+    if first in order:
+        order = [first] + [p for p in order if p != first]
+    return order
+
+
+def _create_with(p, domain):
+    if p in PROVIDERS:
+        return _mailtm_create_account(domain, p)
+    if p == "guerrilla":
+        return _guerrilla_create_account(domain)
+    if p == "tempmail_io":
+        return _tmio_create_account()
+    if p == "tempmail_lol":
+        return _tlol_create_account()
+    return _onesecmail_create_account()
+
+
 def create_temp_email(domain=None):
     """
-    ينشئ بريدًا: mail.tm ثم mail.gw ثم Guerrilla ثم 1secmail. لو اختار المستخدم دومينًا نبدأ بمزوّده.
-    أي فشل يُسجَّل بتفاصيله بسجل أخطاء البوت (لوحة /settings) بدل ما يختفي.
+    ينشئ بريدًا بالترتيب المضبوط من لوحة الأدمن (الافتراضي: mail.tm، mail.gw، temp-mail.io، tempmail.lol، Guerrilla، 1secmail).
+    المزود الذي فشل يُتخطى 5 دقائق (حتى لا ينتظر المستخدم). لو اختار المستخدم دومينًا نبدأ بمزوّده.
+    كل فشل يُسجَّل بتفاصيله بسجل الأخطاء.
     """
     errors = []
-    order = list(PROVIDERS) + ["guerrilla", "1secmail"]
+    order = provider_order()
     chosen_provider = None
     if domain:
         list_all_domains()
         chosen_provider = _domain_cache["map"].get(domain)
         if chosen_provider:
             order = [chosen_provider] + [p for p in order if p != chosen_provider]
-    for p in order:
+    now = time.time()
+    candidates = [p for p in order if _provider_fail_until.get(p, 0) <= now] or order  # لو الكل متخطى نجرب الكل
+    for p in candidates:
         d = domain if p == chosen_provider else None  # الدومين المختار يُستخدم فقط عند مزوّده
         try:
-            if p in PROVIDERS:
-                return _mailtm_create_account(d, p)
-            if p == "guerrilla":
-                return _guerrilla_create_account(d)
-            return _onesecmail_create_account()
+            mailbox = _create_with(p, d)
+            _provider_fail_until.pop(p, None)
+            return mailbox
         except Exception as e:
-            errors.append(f"{p}: {type(e).__name__}: {e}")
+            _provider_fail_until[p] = time.time() + 300
+            errors.append(f"{p}: {type(e).__name__}: {str(e)[:150]}")
     msg = " | ".join(errors)
     log_error("create_email", Exception(msg))
     raise RuntimeError(msg)
@@ -798,6 +881,10 @@ def get_inbox(mailbox):
         return _mailtm_call(mailbox, "/messages").get("hydra:member", [])
     if mailbox["provider"] == "guerrilla":
         return _guerrilla_get_messages(mailbox)
+    if mailbox["provider"] == "tempmail_io":
+        return _tmio_messages(mailbox)
+    if mailbox["provider"] == "tempmail_lol":
+        return _tlol_messages(mailbox)
     return _onesecmail_get_messages(mailbox["login"], mailbox["domain"])
 
 
@@ -806,6 +893,10 @@ def get_message_detail(mailbox, message_id):
         return _mailtm_call(mailbox, f"/messages/{message_id}")
     if mailbox["provider"] == "guerrilla":
         return _guerrilla_get_message_detail(mailbox, message_id)
+    if mailbox["provider"] == "tempmail_io":
+        return _inline_detail(mailbox, message_id, _tmio_messages)
+    if mailbox["provider"] == "tempmail_lol":
+        return _inline_detail(mailbox, message_id, _tlol_messages)
     return _onesecmail_get_message_detail(mailbox["login"], mailbox["domain"], message_id)
 
 
@@ -1540,6 +1631,7 @@ def adm_settings_kb():
         [fbtn(f"⏱ فاصل الفحص التلقائي: {get_int('auto_interval')} ث", "primary", "adm:cy:auto_interval")],
         [fbtn(f"🛡 الحد بين الضغطات: {get_int('rate_limit')} ث", "primary", "adm:cy:rate_limit")],
         [fbtn(f"💾 أقصى بريد محفوظ: {get_int('max_saved')}", "primary", "adm:cy:max_saved")],
+        [fbtn(f"🔀 المزود الأول: {provider_order()[0]}", "primary", "adm:cy:provider_first")],
         [fbtn("✏️ تعديل رسالة الترحيب", "success", "adm:welcome")],
         adm_back(),
     ])
@@ -1788,6 +1880,11 @@ def admin_callback(call):
 
         elif sec == "cy":
             key = parts[2]
+            if key == "provider_first":
+                cur = provider_order()[0]
+                i = DEFAULT_PROVIDER_ORDER.index(cur)
+                set_setting("provider_first", DEFAULT_PROVIDER_ORDER[(i + 1) % len(DEFAULT_PROVIDER_ORDER)])
+                _provider_fail_until.clear()
             vals = CYCLE_VALUES.get(key)
             if vals:
                 cur = get_int(key)
@@ -1841,6 +1938,14 @@ def admin_callback(call):
                     lines.append(f"{ok} {name}: HTTP {r.status_code}\n   {r.text[:90].strip()!r}")
                 except Exception as e:
                     lines.append(f"❌ {name}: {type(e).__name__}: {str(e)[:120]}")
+            # اختبار كامل (إنشاء بريد تجريبي + قراءة صندوقه) للمزودات الجديدة
+            for name, mk in (("tempmail_io", _tmio_create_account), ("tempmail_lol", _tlol_create_account)):
+                try:
+                    mb = mk()
+                    n = len(get_inbox(mb))
+                    lines.append(f"✅ {name}: إنشاء + قراءة الوارد نجحا ({mb['address'].split('@')[1]}، {n} رسالة)")
+                except Exception as e:
+                    lines.append(f"❌ {name}: {type(e).__name__}: {str(e)[:140]}")
             adm_show(call, "\n".join(lines),
                      colored([[fbtn("🔄 إعادة الفحص", "success", "adm:prov")], adm_back()]))
             return
